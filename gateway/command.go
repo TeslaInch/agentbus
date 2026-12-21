@@ -19,6 +19,7 @@ import (
 	"path"
 	"regexp"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"mvdan.cc/sh/v3/syntax"
@@ -834,15 +835,28 @@ func execCommands(script string) []string {
 	var out []string
 	key := false // the last token was a cmd key
 	var prev byte
+	var prevWord string
 	pos := stmtStart
 	var open []jsFrame
 	var topQuestion int // unmatched ? outside any bracket
 	var nextParen frameKind
 	var nextBrace frameKind
-	var classBrace frameKind
-	classDepth := -1
+	var classes []pendingClass
+	topAsync := true
+	pendingAsync := false
+	arrowParenAsync := false
+	pendingGen := false
+	arrowAsync := false
+	closedParenAsync := false
+	identAsync := false
+	asyncLineEnd := -1
 	afterArrow := false
 	afterJump := false
+	exportDefault := false
+	// restricted marks return, yield, break and continue: a line break after
+	// them ends the statement (ASI), so the next token starts a statement.
+	restricted := false
+	restrictedEnd := 0
 
 	questionPtr := func() *int {
 		if len(open) > 0 {
@@ -850,10 +864,37 @@ func execCommands(script string) []string {
 		}
 		return &topQuestion
 	}
+	trimClasses := func(maxDepth int) {
+		for len(classes) > 0 && classes[len(classes)-1].depth > maxDepth {
+			classes = classes[:len(classes)-1]
+		}
+	}
+	scopeFlags := func() (inGen, inAsync bool) {
+		for j := len(open) - 1; j >= 0; j-- {
+			if open[j].isFunc {
+				return open[j].gen, open[j].async
+			}
+		}
+		return false, topAsync
+	}
+	inMethodHolder := func() bool {
+		if len(open) == 0 {
+			return false
+		}
+		top := open[len(open)-1]
+		return top.kind == objectBrace || top.classBody
+	}
 
 	for i := 0; i < len(script); {
 		c := script[i]
-		if key && !isJSSpace(c) && !strings.HasPrefix(script[i:], "//") && !strings.HasPrefix(script[i:], "/*") &&
+		if restricted && jsSpace(script, i) == 0 && !strings.HasPrefix(script[i:], "//") && !strings.HasPrefix(script[i:], "/*") {
+			restricted = false
+			if hasJSLineBreak(script[restrictedEnd:i]) {
+				pos, afterJump, nextParen, nextBrace, afterArrow, exportDefault = stmtStart, false, 0, 0, false, false
+				pendingAsync, arrowParenAsync, pendingGen, arrowAsync, closedParenAsync, identAsync = false, false, false, false, false, false
+			}
+		}
+		if key && jsSpace(script, i) == 0 && !strings.HasPrefix(script[i:], "//") && !strings.HasPrefix(script[i:], "/*") &&
 			c != '"' && c != '\'' && c != '`' {
 			// The value of a cmd key is not a string literal.
 			out = append(out, runTimeCommand)
@@ -868,19 +909,21 @@ func execCommands(script string) []string {
 			} else {
 				i = len(script)
 			}
-		case isJSSpace(c):
-			i++
+		case jsSpace(script, i) > 0:
+			i += jsSpace(script, i)
 		case c == '/' && pos != afterValue:
 			// A regular expression literal, such as /https?:\/\//: its
 			// slashes are not a comment, and its text is not code.
 			i = regexEnd(script, i)
-			prev, pos, key = 'r', afterValue, false
-			nextParen, nextBrace, afterArrow, afterJump = 0, 0, false, false
+			prev, prevWord, pos, key = 'r', "", afterValue, false
+			nextParen, nextBrace, afterArrow, afterJump, exportDefault = 0, 0, false, false, false
+			pendingAsync, pendingGen, arrowAsync, closedParenAsync, identAsync = false, false, false, false, false
 		case c == '"' || c == '\'':
 			v, end, _ := jsString(script, i)
 			i = end
-			prev, pos = c, afterValue
-			nextParen, nextBrace, afterArrow, afterJump = 0, 0, false, false
+			prev, prevWord, pos = c, "", afterValue
+			nextParen, nextBrace, afterArrow, afterJump, exportDefault = 0, 0, false, false, false
+			closedParenAsync, identAsync = false, false
 			if key {
 				out = append(out, v)
 				key = false
@@ -900,7 +943,9 @@ func execCommands(script string) []string {
 		case c == '`':
 			v, end, hasExpr, _ := jsTemplatePart(script, i)
 			i = end
-			nextParen, nextBrace, afterArrow, afterJump = 0, 0, false, false
+			prevWord = ""
+			nextParen, nextBrace, afterArrow, afterJump, exportDefault = 0, 0, false, false, false
+			pendingAsync, pendingGen, arrowAsync, closedParenAsync, identAsync = false, false, false, false, false
 			if hasExpr {
 				if key {
 					out = append(out, runTimeCommand)
@@ -926,79 +971,177 @@ func execCommands(script string) []string {
 			}
 		case c == '}' && len(open) > 0 && open[len(open)-1].kind == templateExpr:
 			open = open[:len(open)-1]
-			if len(open) < classDepth {
-				classBrace, classDepth = 0, -1
-			}
+			trimClasses(len(open))
 			_, end, hasExpr, _ := jsTemplatePart(script, i)
 			i = end
-			key = false
-			nextParen, nextBrace, afterArrow, afterJump = 0, 0, false, false
+			key, prevWord = false, ""
+			nextParen, nextBrace, afterArrow, afterJump, exportDefault = 0, 0, false, false, false
+			pendingAsync, pendingGen, arrowAsync, closedParenAsync, identAsync = false, false, false, false, false
 			if hasExpr {
 				open = append(open, jsFrame{kind: templateExpr})
 				prev, pos = '(', exprStart
 			} else {
 				prev, pos = '`', afterValue
 			}
-		case isIdent(c):
+		case identLen(script, i) > 0:
 			k := i
-			for k < len(script) && isIdent(script[k]) {
-				k++
+			isNumber := c >= '0' && c <= '9'
+			if isNumber {
+				k = numberEnd(script, i)
+			} else {
+				for k < len(script) {
+					n := identLen(script, k)
+					if n == 0 {
+						break
+					}
+					k += n
+				}
 			}
 			word := script[i:k]
+			identName := word
+			if strings.Contains(word, `\u`) {
+				identName = unescapeIdent(word)
+			}
 			// The shorthand {cmd} or {…, cmd}: the value of a variable.
-			if word == "cmd" && len(open) > 0 && open[len(open)-1].kind == objectBrace &&
+			if identName == "cmd" && len(open) > 0 && open[len(open)-1].kind == objectBrace &&
 				(prev == '{' || prev == ',') && (nextIs(script, k, ',') || nextIs(script, k, '}')) {
 				out = append(out, runTimeCommand)
 			}
-			nextBrace, afterArrow = 0, false
+			nextBrace, afterArrow, closedParenAsync, arrowParenAsync = 0, false, false, false
+			inHolder := inMethodHolder()
+			sameLineAsAsync := asyncLineEnd >= 0 && !hasJSLineBreak(script[asyncLineEnd:i])
+			if !sameLineAsAsync && nextParen != headParen && nextParen != exprHeadParen && !(inHolder && pendingGen) {
+				pendingAsync = false
+			}
+			identAsync = !isNumber && prevWord == "async" && sameLineAsAsync
+			if word != "async" {
+				asyncLineEnd = -1
+			}
+			wasExportDefault := exportDefault
+			exportDefault = false
 			if prev == '.' {
 				pos = afterValue
-				nextParen, afterJump = 0, false
+				nextParen, afterJump, pendingAsync, pendingGen, identAsync = 0, false, false, false, false
 			} else if afterJump {
 				// A label after break or continue ends a statement; / after it is a regex.
-				pos, nextParen, afterJump = stmtStart, 0, false
+				pos, nextParen, afterJump, pendingAsync, pendingGen, identAsync = stmtStart, 0, false, false, false, false
+			} else if word == "default" && prevWord == "export" {
+				pos, nextParen, afterJump, exportDefault = exprStart, 0, false, true
+				pendingAsync, pendingGen, identAsync = false, false, false
 			} else {
-				pos, nextParen, classBrace, classDepth, afterJump = stepKeyword(word, pos, nextParen, classBrace, classDepth, len(open))
+				inGen, inAsync := scopeFlags()
+				if word == "await" && len(open) == 0 &&
+					(prevWord == "let" || prevWord == "const" || prevWord == "var" || prevWord == "function") {
+					topAsync = false
+					inAsync = false
+				}
+				// Contextual words are plain names unless their context holds.
+				kw := word
+				switch {
+				case isNumber:
+					kw = ""
+				case word == "async":
+					if nextWordOnLine(script, k, "function") {
+						pendingAsync = true
+						asyncLineEnd = k
+					} else {
+						kw = ""
+						j := skipJS(script, k)
+						if j < len(script) && !hasJSLineBreak(script[k:j]) {
+							if script[j] == '(' && prevWord != "async" {
+								arrowParenAsync = true
+								pendingAsync = false
+							} else {
+								pendingAsync = true
+								asyncLineEnd = k
+							}
+						}
+					}
+				case word == "yield" && !inGen:
+					kw = ""
+				case word == "await" && !inAsync && nextParen != forParen:
+					kw = ""
+				case word == "of" && !(len(open) > 0 && open[len(open)-1].kind == forParen &&
+					pos != exprStart && prevWord != "let" && prevWord != "const" && prevWord != "var"):
+					kw = ""
+				}
+				if kw == "async" && wasExportDefault {
+					exportDefault = true
+				}
+				keepFnMods := word == "async" || kw == "function" ||
+					nextParen == headParen || nextParen == exprHeadParen || inHolder
+				if !keepFnMods {
+					pendingAsync, pendingGen = false, false
+				}
+				var pushClass frameKind
+				pos, nextParen, pushClass, afterJump = stepKeyword(kw, pos, nextParen, wasExportDefault)
+				if pushClass != 0 {
+					classes = append(classes, pendingClass{kind: pushClass, depth: len(open)})
+				}
+				switch kw {
+				case "return", "yield", "break", "continue":
+					restricted, restrictedEnd = true, k
+				}
 			}
 			prev = c
-			key = word == "cmd" && nextIs(script, k, ':')
+			if isNumber {
+				prevWord = ""
+			} else {
+				prevWord = word
+			}
+			key = identName == "cmd" && nextIs(script, k, ':')
 			i = k
 			if key {
 				i = skipJS(script, i) + 1
-				prev, pos = ':', exprStart
-				nextParen = 0
+				prev, prevWord, pos = ':', "", exprStart
+				nextParen, pendingAsync, pendingGen, identAsync = 0, false, false, false
 			}
 		default:
-			afterJump = false
+			afterJump, exportDefault = false, false
+			if asyncLineEnd >= 0 && hasJSLineBreak(script[asyncLineEnd:i]) {
+				pendingAsync = false
+			}
 			if (c == '+' || c == '-') && i+1 < len(script) && script[i+1] == c {
-				prev, pos, key = ')', afterValue, false
+				prev, prevWord, pos, key = ')', "", afterValue, false
 				nextParen, nextBrace, afterArrow = 0, 0, false
+				pendingAsync, pendingGen, closedParenAsync, identAsync = false, false, false, false
 				i += 2
 				continue
 			}
 			if c == '=' && i+1 < len(script) && script[i+1] == '>' {
-				prev, pos, key = '=', exprStart, false
+				arrowAsync = closedParenAsync || identAsync
+				closedParenAsync, identAsync, pendingAsync, pendingGen = false, false, false, false
+				prev, prevWord, pos, key = '=', "", exprStart, false
 				nextParen, nextBrace, afterArrow = 0, 0, true
 				i += 2
 				continue
 			}
+			closedParenAsync, identAsync = false, false
 			if c == '?' && i+1 < len(script) {
 				if script[i+1] == '.' && (i+2 >= len(script) || script[i+2] < '0' || script[i+2] > '9') {
-					prev, pos, key = '.', exprStart, false
-					nextParen, nextBrace, afterArrow = 0, 0, false
+					prev, prevWord, pos, key = '.', "", exprStart, false
+					nextParen, nextBrace, afterArrow, pendingAsync, pendingGen = 0, 0, false, false, false
 					i += 2
 					continue
 				}
 				if script[i+1] == '?' {
-					prev, pos, key = '?', exprStart, false
-					nextParen, nextBrace, afterArrow = 0, 0, false
+					prev, prevWord, pos, key = '?', "", exprStart, false
+					nextParen, nextBrace, afterArrow, pendingAsync, pendingGen = 0, 0, false, false, false
 					i += 2
 					continue
 				}
 			}
 			if c == '*' && (nextParen == headParen || nextParen == exprHeadParen) {
 				// function* f() {} keeps its pending parameter-list kind.
-				prev, pos, key = '*', exprStart, false
+				pendingGen = true
+				prev, prevWord, pos, key = '*', "", exprStart, false
+				nextBrace, afterArrow = 0, false
+				i++
+				continue
+			}
+			if c == '*' && inMethodHolder() && (prev == '{' || prev == ',' || prev == ';' || prev == '}' || prevWord == "async" || prevWord == "static") {
+				pendingGen = true
+				prev, prevWord, pos, key = '*', "", exprStart, false
 				nextBrace, afterArrow = 0, false
 				i++
 				continue
@@ -1008,16 +1151,28 @@ func execCommands(script string) []string {
 			switch c {
 			case '{':
 				bk := blockBrace
+				isClassBody := false
+				isFn, fnGen, fnAsync := false, false, false
 				switch {
 				case savedBrace != 0:
 					bk = savedBrace
-				case classBrace != 0 && len(open) == classDepth:
-					bk = classBrace
-					classBrace, classDepth = 0, -1
-				case pos == exprStart && !wasArrow:
+					isFn, fnGen, fnAsync = true, pendingGen, pendingAsync
+				case len(classes) > 0 && classes[len(classes)-1].depth == len(open) &&
+					(prevWord == "class" || pos != exprStart):
+					bk = classes[len(classes)-1].kind
+					classes = classes[:len(classes)-1]
+					isClassBody = true
+				case wasArrow:
+					bk = blockBrace
+					isFn, fnGen, fnAsync = true, false, arrowAsync
+				case inMethodHolder() && prev == ')' && pos == afterValue:
+					bk = blockBrace
+					isFn, fnGen, fnAsync = true, pendingGen, pendingAsync
+				case pos == exprStart:
 					bk = objectBrace
 				}
-				open = append(open, jsFrame{kind: bk})
+				pendingAsync, pendingGen, arrowAsync = false, false, false
+				open = append(open, jsFrame{kind: bk, classBody: isClassBody, isFunc: isFn, gen: fnGen, async: fnAsync})
 				if bk == objectBrace {
 					pos = exprStart
 				} else {
@@ -1025,6 +1180,7 @@ func execCommands(script string) []string {
 				}
 			case '}':
 				pos = stmtStart
+				pendingAsync, pendingGen, arrowAsync = false, false, false
 				if len(open) > 0 {
 					top := open[len(open)-1].kind
 					open = open[:len(open)-1]
@@ -1032,55 +1188,81 @@ func execCommands(script string) []string {
 						pos = afterValue
 					}
 				}
-				if len(open) < classDepth {
-					classBrace, classDepth = 0, -1
-				}
+				trimClasses(len(open))
 			case '(':
 				pk := groupParen
 				if savedParen != 0 {
 					pk = savedParen
 				}
-				open = append(open, jsFrame{kind: pk})
+				isFnParen := pk == headParen || pk == exprHeadParen
+				fnAsync := pendingAsync
+				arrowCand := pendingAsync || arrowParenAsync
+				fnGen := pendingGen
+				pendingAsync, arrowParenAsync, pendingGen = false, false, false
+				open = append(open, jsFrame{
+					kind:       pk,
+					isFunc:     isFnParen,
+					gen:        fnGen,
+					async:      fnAsync,
+					arrowAsync: arrowCand,
+				})
 				pos = exprStart
 			case ')':
 				pos = afterValue
 				if len(open) > 0 {
-					top := open[len(open)-1].kind
+					top := open[len(open)-1]
 					open = open[:len(open)-1]
-					switch top {
-					case stmtParen:
+					switch top.kind {
+					case stmtParen, forParen:
 						pos = stmtStart
 					case exprHeadParen:
 						nextBrace = exprBodyBrace
+						pendingGen, pendingAsync = top.gen, top.async
 					case headParen:
 						nextBrace = blockBrace
+						pendingGen, pendingAsync = top.gen, top.async
 						pos = stmtStart
+					case groupParen:
+						closedParenAsync = top.arrowAsync
+						if inMethodHolder() {
+							pendingGen, pendingAsync = top.gen, top.async
+						}
 					}
 				}
-				if len(open) < classDepth {
-					classBrace, classDepth = 0, -1
-				}
+				trimClasses(len(open))
 			case '[':
-				open = append(open, jsFrame{kind: arrayBracket})
+				if !inMethodHolder() {
+					pendingAsync, pendingGen = false, false
+				}
+				open = append(open, jsFrame{kind: arrayBracket, gen: pendingGen, async: pendingAsync})
+				pendingAsync, pendingGen = false, false
 				pos = exprStart
 			case ']':
 				if len(open) > 0 {
+					top := open[len(open)-1]
 					open = open[:len(open)-1]
+					if inMethodHolder() {
+						pendingGen, pendingAsync = top.gen, top.async
+					}
 				}
-				if len(open) < classDepth {
-					classBrace, classDepth = 0, -1
-				}
+				trimClasses(len(open))
 				pos = afterValue
 			case ';':
 				pos = stmtStart
+				pendingAsync, pendingGen, arrowAsync = false, false, false
 				*questionPtr() = 0
-				if len(open) == classDepth {
-					classBrace, classDepth = 0, -1
+				if len(open) > 0 && open[len(open)-1].kind == forParen {
+					open[len(open)-1].kind = stmtParen
+				}
+				if len(classes) > 0 && classes[len(classes)-1].depth == len(open) {
+					classes = classes[:len(classes)-1]
 				}
 			case '?':
+				pendingAsync, pendingGen = false, false
 				*questionPtr()++
 				pos = exprStart
 			case ':':
+				pendingAsync, pendingGen = false, false
 				q := questionPtr()
 				if len(open) > 0 && open[len(open)-1].kind == objectBrace && *q == 0 {
 					pos = exprStart
@@ -1092,9 +1274,10 @@ func execCommands(script string) []string {
 					pos = stmtStart
 				}
 			default:
+				pendingAsync, pendingGen = false, false
 				pos = exprStart
 			}
-			prev, key = c, false
+			prev, prevWord, key = c, "", false
 			i++
 		}
 	}
@@ -1132,51 +1315,64 @@ const (
 	templateExpr  frameKind = '$'
 	groupParen    frameKind = '('
 	stmtParen     frameKind = 'p'
+	forParen      frameKind = 'F'
 	headParen     frameKind = 'h'
 	exprHeadParen frameKind = 'f'
 	arrayBracket  frameKind = '['
 )
 
 type jsFrame struct {
-	kind     frameKind
-	question int // unmatched ternary ? operators at this bracket level
+	kind       frameKind
+	question   int  // unmatched ternary ? operators at this bracket level
+	classBody  bool // a class { ... } body, where (params) { opens a method
+	isFunc     bool // function, method, or arrow scope boundary for yield/await
+	gen        bool // generator scope (yield is an operator)
+	async      bool // async scope (await is an operator)
+	arrowAsync bool // async (...) candidate for an arrow function
 }
 
-func stepKeyword(word string, pos jsPos, nextParen, classBrace frameKind, classDepth, depth int) (jsPos, frameKind, frameKind, int, bool) {
+type pendingClass struct {
+	kind  frameKind
+	depth int
+}
+
+func stepKeyword(word string, pos jsPos, nextParen frameKind, exportDefault bool) (jsPos, frameKind, frameKind, bool) {
 	switch word {
-	case "if", "while", "for", "with", "switch":
-		return exprStart, stmtParen, classBrace, classDepth, false
+	case "for":
+		return exprStart, forParen, 0, false
+	case "if", "while", "with", "switch":
+		return exprStart, stmtParen, 0, false
 	case "catch":
-		return stmtStart, stmtParen, classBrace, classDepth, false
+		return stmtStart, stmtParen, 0, false
 	case "function":
-		if pos == exprStart {
-			return exprStart, exprHeadParen, classBrace, classDepth, false
+		if pos == exprStart && !exportDefault {
+			return exprStart, exprHeadParen, 0, false
 		}
-		return exprStart, headParen, classBrace, classDepth, false
+		return exprStart, headParen, 0, false
 	case "class":
-		if pos == exprStart {
-			return exprStart, 0, exprBodyBrace, depth, false
+		if pos == exprStart && !exportDefault {
+			return exprStart, 0, exprBodyBrace, false
 		}
-		return exprStart, 0, blockBrace, depth, false
+		return exprStart, 0, blockBrace, false
 	case "async":
-		return pos, 0, classBrace, classDepth, false
+		return pos, 0, 0, false
 	case "await":
-		if nextParen == stmtParen {
-			return exprStart, stmtParen, classBrace, classDepth, false // for await (...)
+		if nextParen == forParen {
+			return exprStart, forParen, 0, false // for await (...)
 		}
-		return exprStart, 0, classBrace, classDepth, false
+		return exprStart, 0, 0, false
 	case "else", "do", "try", "finally", "export", "debugger":
-		return stmtStart, 0, classBrace, classDepth, false
+		return stmtStart, 0, 0, false
 	case "break", "continue":
-		return stmtStart, 0, classBrace, classDepth, true
+		return stmtStart, 0, 0, true
 	case "return", "typeof", "case", "in", "of", "new", "delete", "void", "throw", "instanceof", "yield", "extends":
-		return exprStart, 0, classBrace, classDepth, false
+		return exprStart, 0, 0, false
 	default:
 		if nextParen == headParen || nextParen == exprHeadParen {
 			// A named function's identifier (function f() {}) keeps nextParen for (.
-			return afterValue, nextParen, classBrace, classDepth, false
+			return afterValue, nextParen, 0, false
 		}
-		return afterValue, 0, classBrace, classDepth, false
+		return afterValue, 0, 0, false
 	}
 }
 
@@ -1184,34 +1380,193 @@ func isJSSpace(c byte) bool {
 	return c == ' ' || c == '\t' || c == '\n' || c == '\r'
 }
 
+func hasJSLineBreak(s string) bool {
+	return strings.ContainsAny(s, "\n\r\u2028\u2029")
+}
+
+// jsSpace is the width of the white space or line terminator at s[i], 0 if
+// none: ASCII space, tab, line breaks, \v, \f, and Unicode Zs, U+FEFF,
+// U+2028 and U+2029, as ECMAScript reads them.
+func jsSpace(s string, i int) int {
+	if c := s[i]; c < utf8.RuneSelf {
+		if isJSSpace(c) || c == '\v' || c == '\f' {
+			return 1
+		}
+		return 0
+	}
+	r, w := utf8.DecodeRuneInString(s[i:])
+	if unicode.Is(unicode.Zs, r) || r == '\uFEFF' || r == '\u2028' || r == '\u2029' {
+		return w
+	}
+	return 0
+}
+
+// identLen is the width of the identifier or number character at s[i], 0 if
+// none, including non-ASCII ECMAScript IdentifierStart / IdentifierPart runes
+// and \uXXXX / \u{X...} Unicode identifier escapes.
+func identLen(s string, i int) int {
+	if c := s[i]; c < utf8.RuneSelf {
+		if isIdent(c) {
+			return 1
+		}
+		if c == '\\' && i+1 < len(s) && s[i+1] == 'u' {
+			if _, has, next := jsEscape(s, i, false); has && next > i+2 {
+				return next - i
+			}
+		}
+		return 0
+	}
+	r, w := utf8.DecodeRuneInString(s[i:])
+	if r == utf8.RuneError && w == 1 {
+		return 0
+	}
+	if unicode.IsLetter(r) || unicode.IsDigit(r) ||
+		unicode.In(r, unicode.Nl, unicode.Mn, unicode.Mc, unicode.Pc, unicode.No) ||
+		r == '\u200C' || r == '\u200D' || r == '\u00B7' || r == '\u0387' ||
+		r == '\u2118' || r == '\u212E' || r == '\u309B' || r == '\u309C' {
+		return w
+	}
+	return 0
+}
+
+func unescapeIdent(word string) string {
+	var b strings.Builder
+	for k := 0; k < len(word); {
+		if word[k] == '\\' && k+1 < len(word) && word[k+1] == 'u' {
+			if r, has, next := jsEscape(word, k, false); has && next > k+2 {
+				b.WriteRune(r)
+				k = next
+				continue
+			}
+		}
+		b.WriteByte(word[k])
+		k++
+	}
+	return b.String()
+}
+
+// numberEnd is the index after the numeric literal at s[i]: 1., 1.5e+3,
+// 0x1F, 0b10, 0o77, 1_000n.
+func numberEnd(s string, i int) int {
+	if i+1 < len(s) && s[i] == '0' {
+		switch s[i+1] {
+		case 'x', 'X':
+			k := i + 2
+			for k < len(s) && (s[k] == '_' || s[k] >= '0' && s[k] <= '9' ||
+				s[k] >= 'a' && s[k] <= 'f' || s[k] >= 'A' && s[k] <= 'F') {
+				k++
+			}
+			if k < len(s) && s[k] == 'n' {
+				k++
+			}
+			return k
+		case 'b', 'B', 'o', 'O':
+			k := i + 2
+			for k < len(s) && (s[k] == '_' || s[k] >= '0' && s[k] <= '7') {
+				k++
+			}
+			if k < len(s) && s[k] == 'n' {
+				k++
+			}
+			return k
+		}
+	}
+	k := i
+	for k < len(s) && (s[k] == '_' || s[k] >= '0' && s[k] <= '9') {
+		k++
+	}
+	if k < len(s) && s[k] == '.' {
+		k++
+		for k < len(s) && (s[k] == '_' || s[k] >= '0' && s[k] <= '9') {
+			k++
+		}
+	}
+	if k < len(s) && (s[k] == 'e' || s[k] == 'E') {
+		e := k + 1
+		if e < len(s) && (s[e] == '+' || s[e] == '-') {
+			e++
+		}
+		if e < len(s) && s[e] >= '0' && s[e] <= '9' {
+			k = e + 1
+			for k < len(s) && (s[k] == '_' || s[k] >= '0' && s[k] <= '9') {
+				k++
+			}
+		}
+	}
+	if k < len(s) && s[k] == 'n' {
+		k++
+	}
+	return k
+}
+
+// nextWordOnLine says whether word is the next token after s[k], on the
+// same line.
+func nextWordOnLine(s string, k int, word string) bool {
+	j := skipJS(s, k)
+	return !hasJSLineBreak(s[k:j]) && strings.HasPrefix(s[j:], word) &&
+		(j+len(word) >= len(s) || identLen(s, j+len(word)) == 0)
+}
+
 // regexEnd is the index after the regular expression literal at s[i],
 // its flags included.
 func regexEnd(s string, i int) int {
 	class := false
-	for i++; i < len(s); i++ {
+	for i++; i < len(s); {
+		if s[i] >= utf8.RuneSelf {
+			r, w := utf8.DecodeRuneInString(s[i:])
+			if r == '\u2028' || r == '\u2029' {
+				return i
+			}
+			i += w
+			continue
+		}
 		switch c := s[i]; {
 		case c == '\\':
 			i++
+			if i < len(s) {
+				r, w := utf8.DecodeRuneInString(s[i:])
+				if r == '\n' || r == '\r' || r == '\u2028' || r == '\u2029' {
+					return i
+				}
+				i += w
+				continue
+			}
 		case c == '[':
 			class = true
 		case c == ']':
 			class = false
-		case c == '\n':
+		case c == '\n' || c == '\r':
 			return i
 		case c == '/' && !class:
 			i++
-			for i < len(s) && isIdent(s[i]) {
-				i++
+			for i < len(s) {
+				n := identLen(s, i)
+				if n == 0 {
+					break
+				}
+				i += n
 			}
 			return i
 		}
+		i++
 	}
 	return i
 }
 
 func lineEnd(s string, i int) int {
-	if e := strings.IndexByte(s[i:], '\n'); e >= 0 {
-		return i + e
+	for k := i; k < len(s); {
+		if s[k] < utf8.RuneSelf {
+			if s[k] == '\n' || s[k] == '\r' {
+				return k
+			}
+			k++
+			continue
+		}
+		r, w := utf8.DecodeRuneInString(s[k:])
+		if r == '\u2028' || r == '\u2029' {
+			return k
+		}
+		k += w
 	}
 	return len(s)
 }
@@ -1219,9 +1574,11 @@ func lineEnd(s string, i int) int {
 // skipJS skips white space and comments from i.
 func skipJS(s string, i int) int {
 	for i < len(s) {
+		if w := jsSpace(s, i); w > 0 {
+			i += w
+			continue
+		}
 		switch {
-		case s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r':
-			i++
 		case strings.HasPrefix(s[i:], "//"):
 			i = lineEnd(s, i)
 		case strings.HasPrefix(s[i:], "/*"):
